@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createCategory,
   createId,
+  copyGuestDataIfAccountEmpty,
+  GUEST_STORAGE_KEY,
   getCategoryProgress,
   getSubtaskProgress,
   isOverdue,
@@ -10,6 +12,7 @@ import {
   removeCategory,
   removeTask,
   saveData,
+  storageKeyForUser,
   toggleSubtaskCompletion,
   toggleTaskCompletion,
   upsertTask,
@@ -177,20 +180,17 @@ describe("LocalStorage persistence", () => {
     expect(loadData(storage)).toEqual(data);
   });
 
-  it("reports malformed saved data and uses starter data", () => {
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("does not replace malformed saved data with starter data", () => {
+    const saved = JSON.stringify({ categories: [], tasks: [{}] });
     const storage = {
-      getItem: () => JSON.stringify({ categories: [], tasks: [{}] }),
+      getItem: () => saved,
       setItem: () => {},
     };
 
-    expect(loadData(storage).categories.length).toBeGreaterThan(0);
-    expect(error).toHaveBeenCalledOnce();
-    error.mockRestore();
+    expect(() => loadData(storage)).toThrow("The saved data has an invalid format.");
   });
 
   it("rejects categories with invalid data", () => {
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const storage = {
       getItem: () =>
         JSON.stringify({
@@ -200,13 +200,10 @@ describe("LocalStorage persistence", () => {
       setItem: () => {},
     };
 
-    expect(loadData(storage).categories.length).toBeGreaterThan(0);
-    expect(error).toHaveBeenCalledOnce();
-    error.mockRestore();
+    expect(() => loadData(storage)).toThrow("The saved data has an invalid format.");
   });
 
   it("rejects tasks with invalid subtasks", () => {
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const storage = {
       getItem: () =>
         JSON.stringify({
@@ -221,13 +218,10 @@ describe("LocalStorage persistence", () => {
       setItem: () => {},
     };
 
-    expect(loadData(storage).categories.length).toBeGreaterThan(0);
-    expect(error).toHaveBeenCalledOnce();
-    error.mockRestore();
+    expect(() => loadData(storage)).toThrow("The saved data has an invalid format.");
   });
 
-  it("reports storage write failures", () => {
-    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  it("surfaces storage write failures", () => {
     const storage = {
       getItem: () => null,
       setItem: () => {
@@ -235,9 +229,59 @@ describe("LocalStorage persistence", () => {
       },
     };
 
-    saveData(emptyData, storage);
+    expect(() => saveData(emptyData, storage)).toThrow("quota");
+  });
 
-    expect(error).toHaveBeenCalledWith("Could not save task data.", expect.any(Error));
-    error.mockRestore();
+  it("isolates each user's local data under a UID-specific key", () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+    };
+    const first = { ...emptyData, tasks: [makeTask({ id: "first" })] };
+    const second = { ...emptyData, tasks: [makeTask({ id: "second" })] };
+    const firstKey = storageKeyForUser("uid-1");
+    const secondKey = storageKeyForUser("uid-2");
+
+    saveData(first, storage, firstKey);
+    saveData(second, storage, secondKey);
+
+    expect(storageKeyForUser()).toBe(GUEST_STORAGE_KEY);
+    expect(loadData(storage, firstKey).tasks[0].id).toBe("first");
+    expect(loadData(storage, secondKey).tasks[0].id).toBe("second");
+    expect(loadData(storage).tasks).not.toEqual(first.tasks);
+  });
+
+  it("copies valid guest data only to an empty account and keeps the guest copy", () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+    };
+    const guest = { ...emptyData, tasks: [makeTask()] };
+    const serialized = JSON.stringify(guest);
+    storage.setItem(GUEST_STORAGE_KEY, serialized);
+
+    expect(copyGuestDataIfAccountEmpty(storage, "new-user")).toBe("copied");
+    expect(storage.getItem(GUEST_STORAGE_KEY)).toBe(serialized);
+    expect(storage.getItem(storageKeyForUser("new-user"))).toBe(serialized);
+
+    storage.setItem(storageKeyForUser("existing-user"), JSON.stringify(emptyData));
+    expect(copyGuestDataIfAccountEmpty(storage, "existing-user")).toBe("account-exists");
+    expect(storage.getItem(storageKeyForUser("existing-user"))).toBe(JSON.stringify(emptyData));
+  });
+
+  it("refuses to migrate corrupted guest data without changing it", () => {
+    const values = new Map<string, string>([[GUEST_STORAGE_KEY, "{corrupt"]]);
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+    };
+
+    expect(() => copyGuestDataIfAccountEmpty(storage, "new-user")).toThrow(
+      "The selected file is not valid JSON.",
+    );
+    expect(storage.getItem(GUEST_STORAGE_KEY)).toBe("{corrupt");
+    expect(storage.getItem(storageKeyForUser("new-user"))).toBeNull();
   });
 });

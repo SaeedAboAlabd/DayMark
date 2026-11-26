@@ -13,11 +13,15 @@ export type Task = {
   occurrenceOf?: string;
 };
 export type Category = { id: string; name: string; color: string };
-export type StoredData = { categories: Category[]; tasks: Task[] };
+export type StoredData = {
+  categories: Category[];
+  tasks: Task[];
+  preferences?: { selectedCategoryId: string; showCompleted: boolean };
+};
 
-type DataStorage = Pick<Storage, "getItem" | "setItem">;
+export type DataStorage = Pick<Storage, "getItem" | "setItem">;
 
-const STORAGE_KEY = "daymark-data-v1";
+export const GUEST_STORAGE_KEY = "daymark-data-v1";
 const colors = ["#5776d8", "#df8b58", "#48a590", "#a177c5", "#d16e79"];
 const starterCategories: Category[] = [
   { id: "study", name: "Study", color: "#5776d8" },
@@ -116,30 +120,55 @@ function isStoredData(value: unknown): value is StoredData {
     Array.isArray(value.categories) &&
     value.categories.every(isCategory) &&
     Array.isArray(value.tasks) &&
-    value.tasks.every(isTask)
+    value.tasks.every(isTask) &&
+    (!("preferences" in value) ||
+      (isRecord(value.preferences) &&
+        typeof value.preferences.selectedCategoryId === "string" &&
+        typeof value.preferences.showCompleted === "boolean"))
   );
 }
 
-// Saved browser data is the source of truth after the first visit; malformed or inaccessible data is reported and falls back to the starter list.
-export function loadData(storage: DataStorage): StoredData {
+export function parseStoredData(value: string): StoredData {
+  let parsed: unknown;
   try {
-    const saved = storage.getItem(STORAGE_KEY);
-    if (!saved) return createInitialData();
-    const parsed: unknown = JSON.parse(saved);
-    if (isStoredData(parsed)) return parsed;
-    throw new Error("Saved task data has an invalid shape.");
-  } catch (error) {
-    console.error("Could not load saved tasks.", error);
-    return createInitialData();
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error("The selected file is not valid JSON.");
   }
+  if (!isStoredData(parsed)) throw new Error("The saved data has an invalid format.");
+  return parsed;
 }
 
-export function saveData(data: StoredData, storage: DataStorage): void {
-  try {
-    storage.setItem(STORAGE_KEY, JSON.stringify(data));
-  } catch (error) {
-    console.error("Could not save task data.", error);
-  }
+export function storageKeyForUser(uid?: string | null): string {
+  return uid ? `${GUEST_STORAGE_KEY}-${uid}` : GUEST_STORAGE_KEY;
+}
+
+export function copyGuestDataIfAccountEmpty(
+  storage: DataStorage,
+  uid: string,
+): "copied" | "account-exists" | "guest-missing" {
+  const accountKey = storageKeyForUser(uid);
+  if (storage.getItem(accountKey) !== null) return "account-exists";
+  const guestData = storage.getItem(GUEST_STORAGE_KEY);
+  if (guestData === null) return "guest-missing";
+  parseStoredData(guestData);
+  if (storage.getItem(accountKey) !== null) return "account-exists";
+  storage.setItem(accountKey, guestData);
+  return "copied";
+}
+
+export function loadData(storage: DataStorage, storageKey = GUEST_STORAGE_KEY): StoredData {
+  const saved = storage.getItem(storageKey);
+  if (saved === null) return createInitialData();
+  return parseStoredData(saved);
+}
+
+export function saveData(
+  data: StoredData,
+  storage: DataStorage,
+  storageKey = GUEST_STORAGE_KEY,
+): void {
+  storage.setItem(storageKey, JSON.stringify(data));
 }
 
 export function createId(): string {
